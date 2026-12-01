@@ -158,10 +158,16 @@ func (b *Bootstrap) InitVCPU(vmfd, vcpufd int) error {
 }
 
 func (b *Bootstrap) InitVCPUWithTopology(vmfd, vcpufd, id, cpus int) error {
-	_ = vmfd
 	cpuid, err := getSupportedCPUID(b.fd)
 	if err != nil {
 		return err
+	}
+	// Older KVM kernels report TSC-deadline support only via this capability.
+	// InitVM has already created the in-kernel local APIC it requires.
+	if supported, err := checkExtension(vmfd, kvmCapTSCDeadlineTimer); err == nil && supported != 0 {
+		if features := ensureCPUIDEntry(cpuid, 1, 0); features != nil {
+			features.Ecx |= 1 << 24
+		}
 	}
 	setCPUIDTopology(cpuid, id, cpus)
 	setCPUIDBrandString(cpuid, hostCPUBrandString())
