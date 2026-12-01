@@ -58,7 +58,10 @@ const (
 	kvmGetXSAVE2           = 0x9000aecf
 )
 
-const kvmCapXSAVE2 = 208
+const (
+	kvmCapTSCDeadlineTimer = 72
+	kvmCapXSAVE2           = 208
+)
 
 const (
 	ia32TSCMSR        = 0x00000010

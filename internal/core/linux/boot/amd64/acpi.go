@@ -102,15 +102,8 @@ func buildBootMADT(numCPUs int) []byte {
 	body = append(body, 1, 12, 0, 0)
 	body = binary.LittleEndian.AppendUint32(body, acpiIOAPICAddress)
 	body = binary.LittleEndian.AppendUint32(body, 0)
-	body = appendMADTInterruptOverride(body, 0, 2, 0)
+	// KVM routes the PIT's IRQ0 to IOAPIC pin 0, the default ACPI mapping.
 	body = appendMADTLocalAPICNMI(body)
-	return body
-}
-
-func appendMADTInterruptOverride(body []byte, irq byte, gsi uint32, flags uint16) []byte {
-	body = append(body, 2, 10, 0, irq)
-	body = binary.LittleEndian.AppendUint32(body, gsi)
-	body = binary.LittleEndian.AppendUint16(body, flags)
 	return body
 }
 
