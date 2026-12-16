@@ -86,7 +86,7 @@ func TestHeadlessGuestIntegration(t *testing.T) {
 			t.Fatalf("guest env bytes changed: %q", value)
 		}
 		if pass == 0 {
-			run("/bin/sh", "-c", "printf 'shared-data' > /data/headless-check; printf 'persistent-home' > /home/jovyan/headless-check")
+			run("/bin/sh", "-c", "ls / >/dev/null; printf 'shared-data' > /data/headless-check; test \"$(ls -A /data)\" = 'headless-check'; printf 'persistent-home' > /home/jovyan/headless-check")
 		} else if ephemeral {
 			run("/bin/sh", "-c", "test ! -e /home/jovyan/headless-check")
 		} else {

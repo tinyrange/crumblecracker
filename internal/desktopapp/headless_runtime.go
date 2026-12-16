@@ -390,9 +390,18 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	}
 	if req.Jupyter != nil {
 		progress("starting_jupyter")
-		return d.startJupyter(ctx, id, req.Jupyter.HostPort)
+		return d.startJupyter(ctx, id, req.Jupyter.HostPort, hasGuestSharePath(req.Shares, "/data"))
 	}
 	return nil
+}
+
+func hasGuestSharePath(shares []headlessShare, guestPath string) bool {
+	for _, share := range shares {
+		if share.GuestPath == guestPath {
+			return true
+		}
+	}
+	return false
 }
 func (d *headlessRuntimeDriver) machine(id string) *appruntime.Runtime {
 	d.mu.Lock()

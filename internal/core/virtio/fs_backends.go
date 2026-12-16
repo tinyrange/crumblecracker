@@ -627,7 +627,15 @@ func (p *passthroughFS) GetAttr(nodeID uint64) (FuseAttr, int32) {
 	if errno != 0 {
 		return FuseAttr{}, errno
 	}
-	info, err := os.Lstat(host)
+	var (
+		info os.FileInfo
+		err  error
+	)
+	if nodeID == 1 {
+		info, err = os.Stat(host)
+	} else {
+		info, err = os.Lstat(host)
+	}
 	if err != nil {
 		return FuseAttr{}, errnoFromError(err)
 	}

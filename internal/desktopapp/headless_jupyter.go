@@ -25,9 +25,13 @@ func (d *headlessRuntimeDriver) Jupyter(id string) *headlessJupyterResult {
 	return &value
 }
 
-func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, port int) error {
+func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, port int, linkDataDir bool) error {
 	api := d.machine(id)
-	response, err := api.RunInContext(ctx, id, client.RunRequest{User: "root", Command: []string{"/bin/sh", "-eu", "-c", startNeurodesktopJupyter}, TimeoutSeconds: 300})
+	script := startNeurodesktopJupyter
+	if linkDataDir {
+		script = linkNeurodesktopDataDir + script
+	}
+	response, err := api.RunInContext(ctx, id, client.RunRequest{User: "root", Command: []string{"/bin/sh", "-eu", "-c", script}, TimeoutSeconds: 300})
 	if err != nil {
 		return err
 	}
@@ -74,6 +78,14 @@ func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, por
 	d.mu.Unlock()
 	return nil
 }
+
+// Expose a configured /data share inside Jupyter's home directory without
+// relying on guest mountpoint detection (shares are served through mountedFS).
+const linkNeurodesktopDataDir = `
+if [ -d /data ] && [ -d /home/jovyan ] && [ ! -e /home/jovyan/data ] && [ ! -L /home/jovyan/data ]; then
+	runuser -u jovyan -- ln -s /data /home/jovyan/data
+fi
+`
 
 // The published Glass image starts this unit from its desktop launcher.
 // Supply the private state that the launcher normally prepares when running
