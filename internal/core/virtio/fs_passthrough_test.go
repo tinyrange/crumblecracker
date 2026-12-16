@@ -319,3 +319,37 @@ func TestPassthroughOpenHandlesAllowRenameAndUnlink(t *testing.T) {
 		}
 	}
 }
+
+func TestPassthroughFSRootSymlinkReportsDirectory(t *testing.T) {
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(realDir, "file.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := os.Symlink("file.txt", filepath.Join(realDir, "child-link")); err != nil {
+		t.Fatal(err)
+	}
+
+	fsys := NewPassthroughFSWithOwner(linkDir, nil, 1000, 1000)
+	attr, errno := fsys.GetAttr(1)
+	if errno != 0 {
+		t.Fatalf("root getattr errno = %d", errno)
+	}
+	if attr.Mode&linuxSIFMT != linuxSIFDIR {
+		t.Fatalf("root mode = %#o, want directory", attr.Mode)
+	}
+	childID, childAttr, errno := fsys.Lookup(1, "child-link")
+	if errno != 0 || childID == 0 {
+		t.Fatalf("lookup child-link: id=%d errno=%d", childID, errno)
+	}
+	if childAttr.Mode&linuxSIFMT != linuxSIFLNK {
+		t.Fatalf("child symlink mode = %#o, want symlink", childAttr.Mode)
+	}
+}

@@ -367,6 +367,11 @@ func NewPassthroughFSWithOwner(root string, meta map[string]fsmeta.Entry, uid, g
 }
 
 func newPassthroughFS(root string, meta map[string]fsmeta.Entry, uid, gid uint32, mapOwner bool) FSBackend {
+	if root != "" {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			root = resolved
+		}
+	}
 	fs := &passthroughFS{
 		root:       root,
 		meta:       meta,
@@ -627,7 +632,15 @@ func (p *passthroughFS) GetAttr(nodeID uint64) (FuseAttr, int32) {
 	if errno != 0 {
 		return FuseAttr{}, errno
 	}
-	info, err := os.Lstat(host)
+	var (
+		info os.FileInfo
+		err  error
+	)
+	if nodeID == 1 {
+		info, err = os.Stat(host)
+	} else {
+		info, err = os.Lstat(host)
+	}
 	if err != nil {
 		return FuseAttr{}, errnoFromError(err)
 	}
@@ -1445,8 +1458,10 @@ func (p *passthroughFS) fileAttr(nodeID uint64, hostPath string, info os.FileInf
 	if info.IsDir() {
 		attr.NLink = maxU32(attr.NLink, 2)
 	}
-	if err := applyHostMetadata(hostPath, &attr); err != nil {
-		return FuseAttr{}, errnoFromError(err)
+	if info.Mode()&os.ModeSymlink == 0 {
+		if err := applyHostMetadata(hostPath, &attr); err != nil {
+			return FuseAttr{}, errnoFromError(err)
+		}
 	}
 	return attr, 0
 }

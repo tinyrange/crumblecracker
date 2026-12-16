@@ -939,13 +939,22 @@ func (m *mountedFS) snapshotDirEntries(node *mountedNode, backend FSBackend, bac
 				continue
 			}
 			childPath := path.Join(node.path, child.name)
+			if m.isMountPath(childPath) || m.isSyntheticPath(childPath) {
+				continue
+			}
 			childID := m.ensureResolvedNode(childPath, backend, child.ino)
 			child.ino = childID
 			names[child.name] = child
 		}
 	}
 	for _, mountChild := range m.mountChildren(node.path) {
-		childID := m.ensureNode(path.Join(node.path, mountChild))
+		childPath := path.Join(node.path, mountChild)
+		var childID uint64
+		if mount := m.exactMount(childPath); mount != nil {
+			childID = m.ensureResolvedNode(childPath, mount.backend, 1)
+		} else {
+			childID = m.ensureNode(childPath)
+		}
 		names[mountChild] = dirEntry{name: mountChild, typ: dirTypeDir, ino: childID}
 	}
 	sorted := make([]string, 0, len(names))
@@ -997,7 +1006,14 @@ func (m *mountedFS) Mkdir(parent uint64, name string, mode uint32, uid uint32, g
 	if parentNode == nil {
 		return 0, FuseAttr{}, -linuxENOENT
 	}
-	childPath := path.Join(parentNode.path, path.Base(path.Clean("/"+name)))
+	childName, ok := cleanChildName(name)
+	if !ok {
+		return 0, FuseAttr{}, -linuxEINVAL
+	}
+	childPath := path.Join(parentNode.path, path.Base(childName))
+	if m.isMountPath(childPath) || m.isSyntheticPath(childPath) {
+		return 0, FuseAttr{}, -linuxEEXIST
+	}
 	backend, backendParent, mount, errno := m.resolveBackendNode(parentNode.path)
 	if errno != 0 {
 		return 0, FuseAttr{}, errno
@@ -1009,7 +1025,7 @@ func (m *mountedFS) Mkdir(parent uint64, name string, mode uint32, uid uint32, g
 	if !ok {
 		return 0, FuseAttr{}, -linuxEROFS
 	}
-	nodeID, attr, errno := mkdirBackend.Mkdir(backendParent, name, mode, uid, gid)
+	nodeID, attr, errno := mkdirBackend.Mkdir(backendParent, childName, mode, uid, gid)
 	if errno != 0 {
 		return 0, FuseAttr{}, errno
 	}
@@ -1497,13 +1513,6 @@ func backendPointer(backend FSBackend) uintptr {
 }
 
 func (m *mountedFS) resolveBackendNodeCached(guestPath string) (FSBackend, uint64, int32) {
-	guestPath = cleanMountPath(guestPath)
-	if guestPath == "/" {
-		return m.root, 1, 0
-	}
-	if node := m.nodeForPath(guestPath); node != nil && node.backendResolved {
-		return node.backend, node.backendNodeID, 0
-	}
 	backend, nodeID, _, errno := m.resolveBackendNode(guestPath)
 	return backend, nodeID, errno
 }
@@ -1514,7 +1523,17 @@ func (m *mountedFS) resolveBackendNode(guestPath string) (FSBackend, uint64, *sh
 		return m.root, 1, nil, 0
 	}
 	mount := m.mountForPath(guestPath)
-	if node := m.nodeForPath(guestPath); node != nil && node.backendResolved {
+	expectedBackend := m.root
+	expectedRoute := "/"
+	if mount != nil {
+		if guestPath == mount.path {
+			return mount.backend, 1, mount, 0
+		}
+		expectedBackend = mount.backend
+		expectedRoute = mount.path
+	}
+	if node := m.nodeForPath(guestPath); node != nil && node.backendResolved &&
+		node.backendRoute == expectedRoute && sameFSBackend(node.backend, expectedBackend) {
 		return node.backend, node.backendNodeID, mount, 0
 	}
 	if mount == nil {
@@ -1522,11 +1541,21 @@ func (m *mountedFS) resolveBackendNode(guestPath string) (FSBackend, uint64, *sh
 		return m.root, nodeID, nil, errno
 	}
 	rel := strings.TrimPrefix(strings.TrimPrefix(guestPath, mount.path), "/")
-	if rel == "" {
-		return mount.backend, 1, mount, 0
-	}
 	nodeID, _, errno := backendLookupPath(mount.backend, "/"+rel)
 	return mount.backend, nodeID, mount, errno
+}
+
+func (m *mountedFS) exactMount(guestPath string) *shareMount {
+	guestPath = cleanMountPath(guestPath)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for i := range m.mounts {
+		if m.mounts[i].path == guestPath {
+			mount := m.mounts[i]
+			return &mount
+		}
+	}
+	return nil
 }
 
 func (m *mountedFS) mountForPath(guestPath string) *shareMount {

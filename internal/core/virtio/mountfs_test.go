@@ -649,6 +649,130 @@ func TestMountedFSOpenDirectorySurvivesRuntimeMountReplacement(t *testing.T) {
 	fsys.ReleaseDir(nodeID, fh)
 }
 
+func TestMountedFSParentReadDirPreservesMountsOverExistingDirectories(t *testing.T) {
+	listNames := func(t *testing.T, fsys *mountedFS, nodeID uint64) []string {
+		t.Helper()
+		fh, errno := fsys.OpenDir(nodeID, 0)
+		if errno != 0 {
+			t.Fatalf("opendir(%d): errno %d", nodeID, errno)
+		}
+		defer fsys.ReleaseDir(nodeID, fh)
+		data, errno := fsys.ReadDir(nodeID, fh, 0, 65536)
+		if errno != 0 {
+			t.Fatalf("readdir(%d): errno %d", nodeID, errno)
+		}
+		entries, _, ok := decodeDirEntries(data)
+		if !ok {
+			t.Fatalf("decode dirents for node %d failed", nodeID)
+		}
+		var names []string
+		for _, entry := range entries {
+			if entry.name != "." && entry.name != ".." {
+				names = append(names, entry.name)
+			}
+		}
+		return names
+	}
+
+	for _, listParentFirst := range []bool{true, false} {
+		name := "lookup_then_list_parent"
+		if listParentFirst {
+			name = "list_parent_first"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := imageBackend(t, map[string]string{
+				"/data/image-only.txt":       "from-image",
+				"/home/jovyan/image-old.txt": "old-home",
+				"/home/other/keep.txt":       "other-user",
+			})
+			hostData := t.TempDir()
+			if err := os.WriteFile(filepath.Join(hostData, "host.txt"), []byte("from-host"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			hostHome := t.TempDir()
+			if err := os.WriteFile(filepath.Join(hostHome, "persistent.txt"), []byte("saved"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			fsys := NewMountedFS(root, []ShareMount{
+				{GuestPath: "/data", Backend: NewPassthroughFSWithOwner(hostData, nil, 1000, 1000), Writable: true, CacheMode: fsCacheStrict},
+				{GuestPath: "/home/jovyan", Backend: NewPassthroughFSWithOwner(hostHome, nil, 1000, 100), Writable: true, CacheMode: fsCacheStrict},
+			}).(*mountedFS)
+
+			if !listParentFirst {
+				dataID, attr, errno := fsys.Lookup(1, "data")
+				if errno != 0 || attr.UID != 1000 {
+					t.Fatalf("initial lookup /data: id=%d uid=%d errno=%d", dataID, attr.UID, errno)
+				}
+			}
+
+			// Listing / and /home must never rebind /data or /home/jovyan to m.root.
+			_ = listNames(t, fsys, 1)
+			homeID, _, errno := fsys.Lookup(1, "home")
+			if errno != 0 {
+				t.Fatalf("lookup /home: errno %d", errno)
+			}
+			homeChildren := listNames(t, fsys, homeID)
+			if len(homeChildren) != 2 || homeChildren[0] != "jovyan" || homeChildren[1] != "other" {
+				t.Fatalf("/home entries = %v, want [jovyan other]", homeChildren)
+			}
+
+			dataID, dataAttr, errno := fsys.Lookup(1, "data")
+			if errno != 0 || dataAttr.UID != 1000 {
+				t.Fatalf("lookup /data after readdir(/): id=%d uid=%d errno=%d", dataID, dataAttr.UID, errno)
+			}
+			if got := listNames(t, fsys, dataID); len(got) != 1 || got[0] != "host.txt" {
+				t.Fatalf("/data entries after readdir(/) = %v, want [host.txt]", got)
+			}
+
+			createdID, createdFH, _, errno := fsys.Create(dataID, "written.txt", linuxOWRONLY|linuxOCREAT|linuxOEXCL, 0o644, 1000, 1000)
+			if errno != 0 {
+				t.Fatalf("create in /data after readdir(/): errno %d", errno)
+			}
+			if _, errno := fsys.Write(createdID, createdFH, 0, []byte("ok"), 0); errno != 0 {
+				t.Fatalf("write in /data: errno %d", errno)
+			}
+			fsys.Release(createdID, createdFH)
+			if raw, err := os.ReadFile(filepath.Join(hostData, "written.txt")); err != nil || string(raw) != "ok" {
+				t.Fatalf("host write-through = %q, %v", raw, err)
+			}
+
+			jovyanID, jovyanAttr, errno := fsys.Lookup(homeID, "jovyan")
+			if errno != 0 || jovyanAttr.UID != 1000 {
+				t.Fatalf("lookup /home/jovyan after readdir(/home): id=%d uid=%d errno=%d", jovyanID, jovyanAttr.UID, errno)
+			}
+			if got := listNames(t, fsys, jovyanID); len(got) != 1 || got[0] != "persistent.txt" {
+				t.Fatalf("/home/jovyan entries after readdir(/home) = %v, want [persistent.txt]", got)
+			}
+		})
+	}
+}
+
+func TestMountedFSMkdirRejectsMountAndSyntheticPaths(t *testing.T) {
+	hostData := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostData, "host.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fsys := NewMountedFS(imageBackend(t, nil), []ShareMount{
+		{GuestPath: "/data", Backend: NewPassthroughFSWithOwner(hostData, nil, 1000, 1000), Writable: true},
+		{GuestPath: "/mnt/sub", Backend: imageBackend(t, map[string]string{"/a": "b"}), Writable: true},
+	}).(*mountedFS)
+
+	if _, _, errno := fsys.Mkdir(1, "data", 0o755, 0, 0); errno != -linuxEEXIST {
+		t.Fatalf("mkdir /data errno = %d, want %d", errno, -linuxEEXIST)
+	}
+	if _, _, errno := fsys.Mkdir(1, "mnt", 0o755, 0, 0); errno != -linuxEEXIST {
+		t.Fatalf("mkdir /mnt errno = %d, want %d", errno, -linuxEEXIST)
+	}
+	dataID, _, errno := fsys.Lookup(1, "data")
+	if errno != 0 {
+		t.Fatalf("lookup /data after mkdir: errno %d", errno)
+	}
+	if _, _, errno := fsys.Lookup(dataID, "host.txt"); errno != 0 {
+		t.Fatalf("lookup /data/host.txt after mkdir: errno %d", errno)
+	}
+}
+
 func BenchmarkImageFSGentooLikeTinyFiles(b *testing.B) {
 	const (
 		fileCount = 1024
