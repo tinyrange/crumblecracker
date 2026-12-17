@@ -83,7 +83,7 @@ func newLinuxHost(software bool) (*openGLHost, error) {
 			return nil, nil, fmt.Errorf("find VirGL render nodes: %w", err)
 		}
 		if len(nodes) == 0 {
-			return nil, nil, errors.New("VirGL requires an accessible DRM render node in /dev/dri")
+			return nil, nil, fmt.Errorf("%w in /dev/dri", ErrRenderNode)
 		}
 		var failures []error
 		for _, node := range nodes {
@@ -213,7 +213,7 @@ func openEGLContext(node string) (_ *hostGL, _ func(), err error) {
 		}
 		file, err = os.OpenFile(node, os.O_RDWR, 0)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("%w: %w", ErrRenderNode, err)
 		}
 		gbm, err = loadGBM()
 		if err != nil {
@@ -272,7 +272,7 @@ func openEGLContext(node string) (_ *hostGL, _ func(), err error) {
 		return nil, nil, err
 	}
 	if err := checkHostGL(gl, resolve, node == ""); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrOpenGLProfile, err)
 	}
 	return gl, cleanup, nil
 }

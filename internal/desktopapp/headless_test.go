@@ -11,6 +11,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/tinyrange/crumblecracker/internal/core/virgl"
+	client "github.com/tinyrange/crumblecracker/internal/protocol"
 )
 
 type headlessFake struct {
@@ -177,6 +180,173 @@ func TestHeadlessGPUDefaultAndOptOut(t *testing.T) {
 			defer fake.mu.Unlock()
 			if fake.gpu != tc.want {
 				t.Fatalf("boot requested acceleration %t, want %t", fake.gpu, tc.want)
+			}
+		})
+	}
+}
+
+func TestHeadlessGPUProbeDiagnostic(t *testing.T) {
+	for _, tc := range []struct {
+		body         string
+		wantFallback bool
+	}{
+		{`{"image_id":"img_test"}`, true},
+		{`{"image_id":"img_test","display":{"gpu_acceleration":false}}`, false},
+	} {
+		s, fake := testHeadlessServer(t)
+		s.gpuProbeErr = rendererFailure(virgl.ErrRenderNode)
+		s.images["img_test"] = headlessImage{ID: "img_test"}
+		op := waitHeadlessOperation(t, s, testHeadlessRequest(s, "POST", "/v1/vms", tc.body, ""))
+		if op.State != "succeeded" || fake.starts != 1 || fake.gpu {
+			t.Fatalf("expected a single software boot, got %+v", op)
+		}
+		_, fallback := op.Result.(map[string]any)["gpu_fallback"]
+		if fallback != tc.wantFallback {
+			t.Fatalf("unexpected fallback diagnostic for %s", tc.body)
+		}
+	}
+}
+
+type failingGPUDriver struct {
+	*headlessFake
+	failure      error
+	phase        string
+	retryErr     error
+	cancelOnStop context.CancelFunc
+	attempts     []headlessVMRequest
+}
+
+func (d *failingGPUDriver) Start(ctx context.Context, id string, r headlessVMRequest, progress func(string)) error {
+	d.attempts = append(d.attempts, r)
+	if len(d.attempts) == 1 {
+		progress(d.phase)
+		return d.failure
+	}
+	if d.stops != 1 || r.Display.GPU {
+		return fmt.Errorf("unsafe retry")
+	}
+	if d.retryErr != nil {
+		progress("starting_jupyter")
+		return d.retryErr
+	}
+	return d.headlessFake.Start(ctx, id, r, progress)
+}
+
+func (d *failingGPUDriver) Stop(ctx context.Context, id string) error {
+	if d.cancelOnStop != nil {
+		d.cancelOnStop()
+	}
+	return d.headlessFake.Stop(ctx, id)
+}
+
+func TestHeadlessGPUFallback(t *testing.T) {
+	if !headlessGPUSupported() {
+		t.Skip("host platform does not support GPU acceleration")
+	}
+	api := &testDesktopRuntime{run: func(_ context.Context, _ string, _ client.RunRequest, event func(client.ExecEvent) error) error {
+		if err := event(client.ExecEvent{Kind: "output", Stream: "stderr", Output: "diagnostic-canary guest output"}); err != nil {
+			return err
+		}
+		return event(client.ExecEvent{Kind: "exit", ExitCode: 40})
+	}}
+	setupErr := runGuestRootScript(t.Context(), api, "vm", "exit 40")
+	rendererErr := fmt.Errorf("boot: %w: diagnostic-canary driver detail", virgl.ErrRendererInit)
+	for _, tc := range []struct {
+		name, phase                string
+		failure                    error
+		explicit, failStop, cancel bool
+		wantCode, fallbackCode     string
+	}{
+		{name: "guest setup", phase: "configuring_graphics", failure: setupErr, fallbackCode: "gpu_virgl_server_missing"},
+		{name: "host renderer", phase: "booting", failure: rendererErr, fallbackCode: "gpu_renderer_failed"},
+		{name: "forced guest", phase: "configuring_graphics", failure: setupErr, explicit: true, wantCode: "gpu_virgl_server_missing"},
+		{name: "forced host", phase: "booting", failure: rendererErr, explicit: true, wantCode: "gpu_renderer_failed"},
+		{name: "unrelated boot error", phase: "booting", failure: fmt.Errorf("diagnostic-canary boot detail"), wantCode: "boot_failed"},
+		{name: "lost guest connection", phase: "configuring_graphics", failure: fmt.Errorf("diagnostic-canary transport detail"), wantCode: "gpu_setup_command_failed"},
+		{name: "cleanup incomplete", phase: "configuring_graphics", failure: setupErr, failStop: true, wantCode: "gpu_virgl_server_missing"},
+		{name: "cancelled during cleanup", phase: "configuring_graphics", failure: setupErr, cancel: true, wantCode: "operation_cancelled"},
+		{name: "software retry failed", phase: "configuring_graphics", failure: setupErr, wantCode: "jupyter_start_failed", fallbackCode: "gpu_virgl_server_missing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, fake := testHeadlessServer(t)
+			s.defaults.Display.GPU = true
+			s.images["img_test"] = headlessImage{ID: "img_test"}
+			driver := &failingGPUDriver{headlessFake: fake, failure: tc.failure, phase: tc.phase}
+			if tc.wantCode != "" && tc.fallbackCode != "" {
+				driver.retryErr = fmt.Errorf("diagnostic-canary jupyter detail")
+			}
+			fake.failStop.Store(tc.failStop)
+			if tc.cancel {
+				driver.cancelOnStop = s.cancel
+			}
+			s.driver = driver
+			body := `{"image_id":"img_test","display":{"width":1280},"home":{"id":"existing"}}`
+			if tc.explicit {
+				body = `{"image_id":"img_test","display":{"gpu_acceleration":true}}`
+			}
+			op := waitHeadlessOperation(t, s, testHeadlessRequest(s, "POST", "/v1/vms", body, ""))
+			status := testHeadlessRequest(s, "GET", "/v1/vms/"+*op.Resource, "", "")
+			var vm headlessVM
+			if err := json.Unmarshal(status.Body.Bytes(), &vm); err != nil {
+				t.Fatal(err)
+			}
+			wantAttempts, wantStops := 1, 1
+			if tc.fallbackCode != "" {
+				wantAttempts++
+				if tc.wantCode != "" {
+					wantStops++
+				}
+			}
+			if len(driver.attempts) != wantAttempts || !driver.attempts[0].Display.GPU || fake.stops != wantStops {
+				t.Fatalf("attempts=%d stops=%d operation=%+v", len(driver.attempts), fake.stops, op)
+			}
+			data, _ := json.Marshal(op)
+			if strings.Contains(string(data), "diagnostic-canary") || strings.Contains(status.Body.String(), "diagnostic-canary") {
+				t.Fatal("exposed raw diagnostic")
+			}
+			if tc.wantCode != "" {
+				if op.Error == nil || op.Error.Code != tc.wantCode || !reflect.DeepEqual(vm.LastError, op.Error) {
+					t.Fatalf("operation=%+v VM error=%+v", op.Error, vm.LastError)
+				}
+				if tc.failStop && (op.Error.Details["cleanup_error"] == nil || testHeadlessRequest(s, "POST", "/v1/vms", body, "").Code != 409) {
+					t.Fatal("incomplete cleanup was not reported or did not block another VM")
+				}
+			} else if op.State != "succeeded" || vm.State != "running" || vm.Config.Display.GPU || vm.LastError != nil {
+				t.Fatalf("operation=%+v VM state=%s GPU=%v", op, vm.State, vm.Config.Display.GPU)
+			}
+			if tc.cancel {
+				return
+			}
+			first := op.Error
+			if tc.fallbackCode != "" {
+				var fields map[string]any
+				if op.Error != nil {
+					fields = op.Error.Details
+					if fields["phase"] != "starting_jupyter" || fields["gpu_acceleration"] != false {
+						t.Fatalf("wrong retry diagnostic: %+v", fields)
+					}
+				} else {
+					fields = op.Result.(map[string]any)
+				}
+				raw, _ := json.Marshal(fields["gpu_fallback"])
+				first = new(headlessError)
+				if err := json.Unmarshal(raw, first); err != nil || first.Code != tc.fallbackCode {
+					t.Fatalf("missing fallback diagnostic: %s", raw)
+				}
+			}
+			if first.Details["phase"] != tc.phase || first.Details["gpu_acceleration"] != true {
+				t.Fatalf("wrong first attempt diagnostic: %+v", first)
+			}
+			if tc.failure == setupErr && first.Details["exit_code"] != float64(40) {
+				t.Fatalf("lost setup status: %+v", first)
+			}
+			if tc.fallbackCode == "" {
+				return
+			}
+			want := driver.attempts[0]
+			want.Display.GPU = false
+			if !reflect.DeepEqual(driver.attempts[1], want) || !reflect.DeepEqual(vm.Config, want) {
+				t.Fatal("software retry changed VM configuration beyond GPU acceleration")
 			}
 		})
 	}

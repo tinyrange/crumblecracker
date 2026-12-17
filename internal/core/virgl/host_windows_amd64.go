@@ -157,7 +157,7 @@ func openWGLContext() (_ *hostGL, _ func(), err error) {
 		return nil, nil, err
 	}
 	if err := checkHostGL(gl, resolveWGLProc, false); err != nil {
-		return nil, nil, err
+		return nil, nil, fmt.Errorf("%w: %w", ErrOpenGLProfile, err)
 	}
 	return gl, cleanup, nil
 }

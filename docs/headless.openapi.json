@@ -403,7 +403,7 @@
         "additionalProperties": false,
         "properties": {
           "gpu_acceleration": {
-            "description": "Defaults to true when the backend can initialize compatible host GPU acceleration. Set false to disable it.",
+            "description": "Omit for automatic GPU selection with one software retry if host renderer initialization or guest graphics setup fails. Set true to require acceleration or false to disable it.",
             "type": "boolean"
           },
           "height": {
@@ -452,6 +452,7 @@
           },
           "details": {
             "additionalProperties": true,
+            "description": "VM start diagnostics include the failing phase and may include gpu_acceleration, exit_code, gpu_fallback or cleanup_error. Nested failures use the Error schema.",
             "type": "object"
           },
           "message": {
@@ -1227,6 +1228,10 @@
       "VMResult": {
         "additionalProperties": false,
         "properties": {
+          "gpu_fallback": {
+            "$ref": "#/components/schemas/Error",
+            "description": "Original GPU diagnostic when automatic selection fell back to software rendering."
+          },
           "jupyter": {
             "additionalProperties": false,
             "description": "Private Jupyter credentials returned only after authenticated HTTP readiness. Never log this object.",

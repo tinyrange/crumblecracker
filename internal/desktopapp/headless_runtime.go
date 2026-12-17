@@ -60,7 +60,12 @@ func (d *headlessRuntimeDriver) Check(ctx context.Context) headlessVirt {
 		backend = "none"
 	}
 	r := headlessVirt{Supported: supported, Backend: backend}
+	start := time.Now()
 	state, err := d.pullAPI.VMSupportedContext(ctx)
+	defer func() {
+		d.config.log.event("virtualization", "backend", backend, "supported", supported, "accessible", r.Accessible, "reason", r.Reason,
+			"duration_ms", time.Since(start).Milliseconds(), "cause", logCause(err))
+	}()
 	if err == nil && state.Supported {
 		r.Accessible = true
 		return r
@@ -266,6 +271,8 @@ func (d *headlessRuntimeDriver) Pull(ctx context.Context, req headlessPullReques
 		imageResult = headlessImage{ID: headlessID("img_"), Reference: req.Reference, Digest: digest, Platform: req.Platform, CacheHit: cacheHit}
 	}()
 	wg.Wait()
+	d.config.log.event("pull_transfers_finished", "image_cause", logCause(imageErr), "kernel_cause", logCause(kernelErr),
+		"kernel_version", kernel.Version, "kernel_cached", kernel.CacheHit, "image_cached", imageResult.CacheHit)
 	if kernelErr != nil && kernelErr != context.Canceled {
 		e := asHeadlessError(kernelErr, "kernel_pull_failed")
 		e.Details["branch"] = "kernel"
@@ -336,6 +343,8 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	if err != nil {
 		return err
 	}
+	log := d.config.log
+	log.event("storage_prepared", "vm_id", id, "shares", len(shares), "persistent_mounts", len(homes))
 	opts := appruntime.Options{CacheDir: d.cache}
 	if req.CVMFS.Enabled {
 		c := d.config.CVMFSHostMount
@@ -352,6 +361,7 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	d.mu.Lock()
 	d.machines[id] = api
 	d.mu.Unlock()
+	log.event("runtime_ready", "vm_id", id, "cvmfs", req.CVMFS.Enabled)
 	if req.CVMFS.Enabled && req.CVMFS.Mirror == "auto" {
 		progress("connecting_cvmfs")
 		c := d.config.CVMFSHostMount
@@ -359,6 +369,7 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 		if err != nil {
 			return err
 		}
+		log.event("cvmfs_probe_finished", "vm_id", id, "mirror_selected", probe.SelectedMirror != "")
 		if err := api.SelectCVMFSMirrorContext(ctx, client.CVMFSMirrorSelectionRequest{Repo: c.Repo, Mirror: probe.SelectedMirror}); err != nil {
 			return err
 		}
@@ -378,13 +389,20 @@ func (d *headlessRuntimeDriver) Start(ctx context.Context, id string, req headle
 	}
 	request := client.CreateInstanceRequest{Image: prepared.name, DefaultUser: req.User, InitSystem: "systemd", Shares: shares, PersistentMounts: homes, Network: network, Display: &client.DisplayConfig{Width: uint32(req.Display.Width), Height: uint32(req.Display.Height), Accelerated3D: req.Display.GPU}, KernelModules: appKernelModules(runtimeArchitecture()), Env: env, MemoryMB: req.Memory, CPUs: req.CPUs, AMD64Emulation: d.config.AMD64Emulation, TimeoutSeconds: float64(req.BootTimeout)}
 	progress("booting")
+	bootStart := time.Now()
+	log.event("guest_boot_start", "vm_id", id, "kernel_version", prepared.image.Kernel.Version, "image_digest", prepared.image.Digest,
+		"gpu", request.Display.Accelerated3D, "init", request.InitSystem, "forwarded_ports", len(network.PortForwards))
 	_, err = api.CreatePreparedInstance(ctx, id, request, prepared.image.Kernel.Version)
+	log.event("guest_boot_finished", "vm_id", id, "duration_ms", time.Since(bootStart).Milliseconds(), "success", err == nil, "cause", logCause(err))
 	if err != nil {
 		return err
 	}
 	if req.Display.GPU && strings.TrimSpace(d.config.ExperimentalGPUDesktopSetup) != "" {
 		progress("configuring_graphics")
-		if err := runGuestRootScript(ctx, api, id, d.config.ExperimentalGPUDesktopSetup); err != nil {
+		setupStart := time.Now()
+		err := runGuestRootScript(ctx, api, id, d.config.ExperimentalGPUDesktopSetup)
+		log.event("gpu_setup_finished", "vm_id", id, "duration_ms", time.Since(setupStart).Milliseconds(), "success", err == nil, "cause", logCause(err))
+		if err != nil {
 			return fmt.Errorf("configure accelerated Neurodesk desktop: %w", err)
 		}
 	}
@@ -447,7 +465,13 @@ func (d *headlessRuntimeDriver) Status(ctx context.Context, id string) (string, 
 	state, err := api.InstanceStatusOfContext(ctx, id)
 	return state.Status, err
 }
-func (d *headlessRuntimeDriver) Stop(ctx context.Context, id string) error {
+func (d *headlessRuntimeDriver) Stop(ctx context.Context, id string) (retErr error) {
+	log := d.config.log
+	start := time.Now()
+	log.event("stop_start", "vm_id", id)
+	defer func() {
+		log.event("stop_finished", "vm_id", id, "duration_ms", time.Since(start).Milliseconds(), "cause", logCause(retErr))
+	}()
 	api := d.machine(id)
 	if api == nil {
 		return nil
@@ -461,6 +485,7 @@ func (d *headlessRuntimeDriver) Stop(ctx context.Context, id string) error {
 		// guest exit, rather than interpreting a transport EOF as shutdown success.
 		fmt.Fprintln(os.Stderr, "NeurodeskAppX: requesting guest poweroff")
 		response, commandErr := api.RunInContext(ctx, id, client.RunRequest{Command: []string{"systemctl", "start", "poweroff.target", "--no-block"}, User: "root"})
+		log.event("poweroff_requested", "vm_id", id, "exit_code", response.ExitCode, "cause", logCause(commandErr))
 		if commandErr != nil {
 			fmt.Fprintln(os.Stderr, "NeurodeskAppX: guest poweroff control connection closed; waiting for exit")
 		} else if response.ExitCode != 0 {
@@ -485,6 +510,7 @@ func (d *headlessRuntimeDriver) Stop(ctx context.Context, id string) error {
 			}
 		}
 	}
+	log.event("runtime_release", "vm_id", id, "state", state.Status)
 	fmt.Fprintln(os.Stderr, "NeurodeskAppX: guest exited; releasing runtime resources")
 	if err := api.ShutdownContext(ctx); err != nil {
 		return err

@@ -20,7 +20,14 @@ import (
 	"github.com/tinyrange/gowin/window"
 )
 
-func runHeadless(cacheOverride string) error {
+func runHeadless(cacheOverride string) (retErr error) {
+	log := appConfig.log
+	stage := "settings"
+	defer func() {
+		if retErr != nil {
+			log.event("backend_error", "stage", stage, "cause", logCause(retErr))
+		}
+	}()
 	// The caller is the product's original main goroutine. In particular, Cocoa
 	// creation and polling must stay here while HTTP handlers run independently.
 	runtime.LockOSThread()
@@ -29,36 +36,45 @@ func runHeadless(cacheOverride string) error {
 	if err != nil {
 		return err
 	}
+	stage = "cache"
 	cache, err := resolveAppCacheDir(cacheOverride, settings.systemInstall())
 	if err != nil {
 		return err
 	}
+	stage = "storage"
 	storage, err := headlessStoragePath(appConfig.DefaultStorage)
 	if err != nil {
 		return err
 	}
+	stage = "runtime"
 	driver, err := newHeadlessRuntimeDriver(cache, appConfig)
 	if err != nil {
 		return err
 	}
+	stage = "authentication"
 	var secret [32]byte
 	if _, err := rand.Read(secret[:]); err != nil {
 		return err
 	}
 	token := base64.RawURLEncoding.EncodeToString(secret[:])
+	stage = "listener"
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
+	stage = "gpu_detection"
 	control := newHeadlessServer(appConfig, storage, listener.Addr().String(), token, driver)
 	server := &http.Server{Handler: control, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 310 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- server.Serve(listener) }()
 	defer server.Close()
+	stage = "ready_handshake"
 	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"event": "ready", "protocol": "ndappx", "api_version": 1, "base_url": "http://" + listener.Addr().String(), "token": token, "pid": os.Getpid()}); err != nil {
 		return err
 	}
+	stage = "serving"
+	log.event("backend_ready", "api_version", 1, "gpu_supported", headlessGPUSupported(), "gpu_default", control.defaults.Display.GPU)
 	signals := make(chan os.Signal, 1)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
@@ -92,9 +108,11 @@ func runHeadless(cacheOverride string) error {
 	go func() {
 		select {
 		case <-watch.Done():
-		case <-signals:
+		case sig := <-signals:
+			log.event("shutdown_trigger", "signal", sig.String())
 			shutdown(nil)
 		case <-eof:
+			log.event("shutdown_trigger", "stdin_closed", true)
 			shutdown(nil)
 		case err := <-serveErr:
 			if !errors.Is(err, http.ErrServerClosed) {
@@ -106,7 +124,9 @@ func runHeadless(cacheOverride string) error {
 	for {
 		select {
 		case request := <-driver.native:
+			log.event("glass_open", "vm_id", request.id, "width", request.request.Width, "height", request.request.Height)
 			err := openHeadlessDisplay(request)
+			log.event("glass_detached", "vm_id", request.id, "cause", logCause(err))
 			fmt.Fprintln(os.Stderr, "NeurodeskAppX: native Glass window detached")
 			request.done <- err
 		case <-control.stopped:
@@ -231,6 +251,7 @@ func (s *headlessServer) monitorVMs() {
 			vm := s.vms[id]
 			if vm.State == "running" {
 				vm.State = "failed"
+				s.config.log.event("guest_exited", "vm_id", id, "state", state)
 				vm.LastError = headlessFailure("guest_exited", "Guest exited unexpectedly")
 				if vm.cancel != nil {
 					vm.cancel()

@@ -123,7 +123,7 @@ func StartManagedSessionWithNetOptions(ctx context.Context, kernel []byte, initr
 			if err != nil {
 				_ = listener.Close()
 				vsock.Close()
-				return nil, fmt.Errorf("create experimental VirGL renderer: %w", err)
+				return nil, fmt.Errorf("%w: %w", virgl.ErrRendererInit, err)
 			}
 		}
 		gpu := virtio.NewGPUWithRenderer(amd64vm.GPUBase, amd64vm.GPUSize, amd64vm.GPUIRQ, framebuffer, renderer)

@@ -19,7 +19,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/tinyrange/crumblecracker/internal/core/virgl"
 	ccdisplay "github.com/tinyrange/crumblecracker/internal/display"
 	"github.com/tinyrange/crumblecracker/internal/protocol"
 )
@@ -61,6 +60,10 @@ func Run(config Config, args []string) (retErr error) {
 	accelerateGPU := fs.Bool("gpu-acceleration", true, "Enable GPU acceleration for this launch (set false to disable it)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if appConfig.Kind == "ndappx" {
+		appConfig.log = startSessionLog(*headless, *vnc, *cacheDir != "")
+		defer func() { appConfig.log.close(retErr) }()
 	}
 	if *headless {
 		if appConfig.Kind != "ndappx" {
@@ -207,7 +210,7 @@ func Run(config Config, args []string) (retErr error) {
 	}
 	gpuEnabled := false
 	if selectedGPUAcceleration && gpuAccelerationAvailable {
-		probeErr := virgl.ProbeHostRenderer()
+		probeErr := probeAppRenderer(appConfig.log)
 		if probeErr != nil && gpuOptionSet {
 			return fmt.Errorf("GPU acceleration unavailable: %w", probeErr)
 		}
@@ -351,6 +354,11 @@ func Run(config Config, args []string) (retErr error) {
 		}
 		start := func(ctx context.Context, options startupOptions, publish func(startupProgress)) (started displayStarted, retErr error) {
 			options = normalizeResourceOptions(options)
+			appConfig.log.event("desktop_start", "gpu", options.GPUAcceleration && options.GPUAccelerationAvailable, "memory_mib", options.MemoryMB,
+				"cpus", options.CPUs, "width", options.DisplayWidth, "height", options.DisplayHeight)
+			defer func() {
+				appConfig.log.event("desktop_start_finished", "success", retErr == nil, "cause", logCause(retErr))
+			}()
 			desiredCacheDir, err := resolveAppCacheDir(*cacheDir, options.SystemInstall)
 			if err != nil {
 				return displayStarted{}, err
@@ -521,7 +529,11 @@ func Run(config Config, args []string) (retErr error) {
 					return displayStarted{}, fmt.Errorf("connect CVMFS before VM start: %w", err)
 				}
 			}
+			appConfig.log.event("guest_boot_start", "gpu", startRequest.Display != nil && startRequest.Display.Accelerated3D)
 			state, err := api.CreateInstanceStreamWithIDContext(ctx, *name, startRequest, func(event client.BootEvent) error {
+				if event.Kind == "status" {
+					appConfig.log.event("guest_boot_status", "status", event.Message)
+				}
 				if *dmesg && event.Kind == "serial" && event.Data != "" {
 					_, _ = io.WriteString(os.Stderr, event.Data)
 				}
@@ -703,7 +715,11 @@ func Run(config Config, args []string) (retErr error) {
 		}
 		defer webApp.Close()
 	}
+	appConfig.log.event("guest_boot_start", "gpu", request.Display != nil && request.Display.Accelerated3D, "memory_mib", request.MemoryMB, "cpus", request.CPUs)
 	state, err := api.CreateInstanceStreamWithIDContext(lifetimeContext, *name, request, func(event client.BootEvent) error {
+		if event.Kind == "status" {
+			appConfig.log.event("guest_boot_status", "status", event.Message)
+		}
 		if *dmesg && event.Kind == "serial" && event.Data != "" {
 			_, _ = io.WriteString(os.Stderr, event.Data)
 		}
@@ -804,8 +820,11 @@ func runGuestRootScript(ctx context.Context, api desktopRuntime, name, script st
 	if err != nil {
 		return err
 	}
+	if exitCode < 0 {
+		return errors.New("guest setup did not report an exit status")
+	}
 	if exitCode != 0 {
-		return fmt.Errorf("guest setup exited with status %d", exitCode)
+		return guestSetupExitError(exitCode)
 	}
 	return nil
 }
