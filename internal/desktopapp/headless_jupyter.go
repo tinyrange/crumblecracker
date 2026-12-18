@@ -26,12 +26,16 @@ func (d *headlessRuntimeDriver) Jupyter(id string) *headlessJupyterResult {
 }
 
 func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, port int, linkDataDir bool) error {
+	start := time.Now()
+	log := d.config.log
+	log.event("jupyter_start", "vm_id", id, "link_data", linkDataDir)
 	api := d.machine(id)
 	script := startNeurodesktopJupyter
 	if linkDataDir {
 		script = linkNeurodesktopDataDir + script
 	}
 	response, err := api.RunInContext(ctx, id, client.RunRequest{User: "root", Command: []string{"/bin/sh", "-eu", "-c", script}, TimeoutSeconds: 300})
+	log.event("jupyter_service", "vm_id", id, "exit_code", response.ExitCode, "cause", logCause(err))
 	if err != nil {
 		return err
 	}
@@ -50,19 +54,24 @@ func (d *headlessRuntimeDriver) startJupyter(ctx context.Context, id string, por
 	transport := &http.Transport{Proxy: nil}
 	defer transport.CloseIdleConnections()
 	probe := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	for {
+	for attempt := 1; ; attempt++ {
 		request, err := http.NewRequestWithContext(ctx, "GET", base+"/api/status", nil)
 		if err != nil {
 			return err
 		}
 		request.Header.Set("Authorization", "token "+token)
 		res, err := probe.Do(request)
+		status := 0
 		if err == nil {
+			status = res.StatusCode
 			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 4096))
 			res.Body.Close()
-			if res.StatusCode == 200 {
-				break
-			}
+		}
+		if attempt == 1 || attempt%20 == 0 || status == http.StatusOK {
+			log.event("jupyter_probe", "vm_id", id, "attempt", attempt, "http_status", status, "duration_ms", time.Since(start).Milliseconds(), "cause", logCause(err))
+		}
+		if status == http.StatusOK {
+			break
 		}
 		select {
 		case <-ctx.Done():

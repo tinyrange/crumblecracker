@@ -271,7 +271,7 @@ func newManagedDesktop(backend *virtio.SimpleVsockBackend, opts ManagedSessionOp
 		renderer, err = virgl.NewHostRenderer()
 		if err != nil {
 			closeManagedDisplayListeners(clipboardListener, displayListener)
-			return nil, nil, nil, nil, fmt.Errorf("create experimental VirGL renderer: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("%w: %w", virgl.ErrRendererInit, err)
 		}
 	}
 	gpu := virtio.NewGPUWithRenderer(amd64vm.GPUBase, amd64vm.GPUSize, amd64vm.GPUIRQ, framebuffer, renderer)

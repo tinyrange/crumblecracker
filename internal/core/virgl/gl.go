@@ -277,6 +277,7 @@ const (
 )
 
 type hostGL struct {
+	vendor, version                 string
 	renderer                        string
 	uniformBufferAlignment          uint32
 	genTextures                     func(int32, *uint32)
@@ -747,6 +748,8 @@ func checkHostGL(gl *hostGL, resolve func(string) (uintptr, error), allowSoftwar
 	purego.RegisterFunc(&getString, getStringAddr)
 	purego.RegisterFunc(&getInteger, getIntegerAddr)
 
+	gl.vendor = getString(0x1f00)   // GL_VENDOR
+	gl.version = getString(0x1f02)  // GL_VERSION
 	gl.renderer = getString(0x1f01) // GL_RENDERER
 	if gl.renderer == "" {
 		return errors.New("current OpenGL context returned no renderer identity")

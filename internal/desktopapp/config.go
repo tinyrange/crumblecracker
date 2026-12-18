@@ -9,6 +9,7 @@ import (
 // desktop applications. Runtime, setup, display, input, update, and lifecycle
 // behavior lives in this package so fixes are shared by every branded app.
 type Config struct {
+	log                                *sessionLog
 	ProductName                        string
 	Subtitle                           string
 	Kind                               string

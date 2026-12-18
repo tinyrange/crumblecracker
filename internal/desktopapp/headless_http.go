@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/tinyrange/crumblecracker/internal/core/oci"
-	"github.com/tinyrange/crumblecracker/internal/core/virgl"
 )
 
 type headlessReplay struct {
@@ -35,6 +34,7 @@ type headlessServer struct {
 	driver       headlessDriver
 	config       Config
 	defaults     headlessVMRequest
+	gpuProbeErr  *headlessError
 	token, host  string
 	closing      bool
 	operations   map[string]*headlessOperation
@@ -53,8 +53,16 @@ type headlessServer struct {
 func newHeadlessServer(config Config, storage, host, token string, driver headlessDriver) *headlessServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	defaults := headlessDefaults(config, storage)
-	defaults.Display.GPU = config.ExperimentalGPUAcceleration && headlessGPUSupported() && virgl.ProbeHostRenderer() == nil
-	return &headlessServer{config: config, defaults: defaults, host: host, token: token, driver: driver, operations: map[string]*headlessOperation{}, trackers: map[string]*headlessProgressTracker{}, images: map[string]headlessImage{}, vms: map[string]*headlessVM{}, replays: map[string]*headlessReplay{}, ctx: ctx, cancel: cancel, shutdownGate: make(chan struct{}, 1), stopped: make(chan struct{})}
+	s := &headlessServer{config: config, defaults: defaults, host: host, token: token, driver: driver, operations: map[string]*headlessOperation{}, trackers: map[string]*headlessProgressTracker{}, images: map[string]headlessImage{}, vms: map[string]*headlessVM{}, replays: map[string]*headlessReplay{}, ctx: ctx, cancel: cancel, shutdownGate: make(chan struct{}, 1), stopped: make(chan struct{})}
+	if config.ExperimentalGPUAcceleration && headlessGPUSupported() {
+		if err := probeAppRenderer(config.log); err != nil {
+			s.gpuProbeErr = rendererFailure(err)
+			s.gpuProbeErr.Details["phase"] = "probing_graphics"
+		} else {
+			s.defaults.Display.GPU = true
+		}
+	}
+	return s
 }
 func headlessID(prefix string) string {
 	var b [16]byte
@@ -370,6 +378,7 @@ func (s *headlessServer) read(w http.ResponseWriter, r *http.Request, route stri
 func (s *headlessServer) accept(w http.ResponseWriter, kind string, resource *string) *headlessOperation {
 	op := &headlessOperation{ID: headlessID("op_"), Kind: kind, Resource: resource, State: "queued", Phase: "queued", Created: time.Now().UTC()}
 	s.operations[op.ID] = op
+	s.config.log.event("operation_accepted", "kind", kind, "operation_id", op.ID, "vm_id", resource)
 	w.Header().Set("Location", "/v1/operations/"+op.ID)
 	headlessJSON(w, 202, headlessAcceptance{op.ID, kind, "queued", resource})
 	return op
@@ -377,6 +386,7 @@ func (s *headlessServer) accept(w http.ResponseWriter, kind string, resource *st
 func (s *headlessServer) finish(op *headlessOperation, result any, err error, code string) {
 	now := time.Now().UTC()
 	op.Finished = &now
+	lastPhase := op.Phase
 	op.Phase = "complete"
 	op.State = "succeeded"
 	op.Result = result
@@ -388,10 +398,13 @@ func (s *headlessServer) finish(op *headlessOperation, result any, err error, co
 			op.State = "cancelled"
 		}
 	}
+	s.config.log.event("operation_finished", "kind", op.Kind, "operation_id", op.ID, "vm_id", op.Resource, "state", op.State,
+		"last_phase", lastPhase, "duration_ms", now.Sub(op.Created).Milliseconds(), "cause", logCause(err))
 }
 func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route string, body []byte) {
 	fail := func(err error) {
 		e := asHeadlessError(err, "internal_error")
+		s.config.log.event("request_failed", "route", route, "status", headlessErrorStatus(e), "code", e.Code, "cause", logCause(err))
 		headlessJSON(w, headlessErrorStatus(e), map[string]any{"error": e})
 	}
 	if route == "shutdown" {
@@ -446,6 +459,7 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 			return
 		}
 		op := s.accept(w, "image_pull", nil)
+		s.config.log.event("pull_start", "operation_id", op.ID, "platform", req.Platform, "archive", archive, "policy", req.Policy, "timeout_s", req.Timeout)
 		tracker := newHeadlessProgressTracker()
 		s.trackers[op.ID] = tracker
 		s.jobs.Add(1)
@@ -456,12 +470,24 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 			s.mu.Lock()
 			op.State = "running"
 			s.mu.Unlock()
-			result, err := s.driver.Pull(ctx, req, func(t headlessTransfer) { s.mu.Lock(); tracker.update(t, time.Now()); s.mu.Unlock() })
+			result, err := s.driver.Pull(ctx, req, func(t headlessTransfer) {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				if t.PlanningComplete && !tracker.planned[t.Branch] {
+					s.config.log.event("pull_planned", "operation_id", op.ID, "branch", t.Branch, "artifacts", len(tracker.artifacts))
+				}
+				tracker.update(t, time.Now())
+			})
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			tracker.finish(err, time.Now())
 			if err == nil {
 				s.images[result.ID] = result
+				s.config.log.event("image_prepared", "operation_id", op.ID, "image_id", result.ID, "digest", result.Digest,
+					"image_cached", result.CacheHit, "kernel_version", result.Kernel.Version, "kernel_cached", result.Kernel.CacheHit)
+			} else {
+				s.config.log.event("pull_failed", "operation_id", op.ID, "branch", asHeadlessError(err, "image_pull_failed").Details["branch"],
+					"artifacts", len(tracker.artifacts), "cause", logCause(err))
 			}
 			s.finish(op, result, err, "image_pull_failed")
 		}()
@@ -472,25 +498,27 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 			fail(err)
 			return
 		}
-		var raw map[string]json.RawMessage
-		_ = json.Unmarshal(body, &raw)
-		for _, field := range []struct{ object, key string }{{"storage", "host_path"}} {
-			if value, ok := raw[field.object]; ok {
-				var nested map[string]json.RawMessage
-				_ = json.Unmarshal(value, &nested)
-				if _, ok := nested[field.key]; !ok {
-					fail(headlessFailure("invalid_request", field.object+"."+field.key+" is required"))
-					return
-				}
-			}
+		// Defaults are applied before decoding. Keep track of explicit overrides
+		// so that only an omitted GPU choice permits a software fallback.
+		var supplied struct {
+			Display struct {
+				GPU *bool `json:"gpu_acceleration"`
+			} `json:"display"`
+			Storage *struct {
+				HostPath *string `json:"host_path"`
+			} `json:"storage"`
+			CVMFS struct {
+				CacheLimit *int64 `json:"cache_limit_bytes"`
+			} `json:"cvmfs"`
 		}
-		if value, ok := raw["cvmfs"]; ok {
-			var nested map[string]json.RawMessage
-			_ = json.Unmarshal(value, &nested)
-			if _, ok := nested["cache_limit_bytes"]; ok && req.CVMFS.CacheLimit <= 0 {
-				fail(headlessFailure("invalid_request", "cvmfs.cache_limit_bytes must be positive"))
-				return
-			}
+		_ = json.Unmarshal(body, &supplied)
+		if supplied.Storage != nil && supplied.Storage.HostPath == nil {
+			fail(headlessFailure("invalid_request", "storage.host_path is required"))
+			return
+		}
+		if supplied.CVMFS.CacheLimit != nil && req.CVMFS.CacheLimit <= 0 {
+			fail(headlessFailure("invalid_request", "cvmfs.cache_limit_bytes must be positive"))
+			return
 		}
 		if err := req.validate(s.config); err != nil {
 			fail(err)
@@ -526,15 +554,8 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 			defer cancel()
 			s.mu.Lock()
 			op.State = "running"
-			op.Phase = "preparing_storage"
 			s.mu.Unlock()
-			err := s.driver.Start(ctx, id, req, s.phaseReporter(op))
-			released := false
-			if err != nil {
-				cleanup, finishCleanup := context.WithTimeout(context.Background(), 15*time.Second)
-				released = s.driver.Stop(cleanup, id) == nil
-				finishCleanup()
-			}
+			released, fallback, err := s.startVM(ctx, vm, op, supplied.Display.GPU == nil)
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if vm.State == "starting" {
@@ -547,6 +568,9 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 				vm.Active = nil
 			}
 			result := map[string]any{"vm_id": id, "state": "running"}
+			if fallback != nil {
+				result["gpu_fallback"] = fallback
+			}
 			if provider, ok := s.driver.(interface {
 				Jupyter(string) *headlessJupyterResult
 			}); ok && err == nil {
@@ -648,11 +672,13 @@ func (s *headlessServer) mutate(w http.ResponseWriter, r *http.Request, route st
 		}()
 	}
 }
+
 func (s *headlessServer) phaseReporter(op *headlessOperation) func(string) {
 	return func(phase string) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if op.State == "running" {
+			s.config.log.event("operation_phase", "operation_id", op.ID, "vm_id", op.Resource, "phase", phase, "operation_ms", time.Since(op.Created).Milliseconds())
 			op.Phase = phase
 		}
 	}
@@ -688,6 +714,7 @@ func (s *headlessServer) spawnGlass(w http.ResponseWriter, vm *headlessVM, req h
 			if ctx.Err() != nil {
 				return
 			}
+			s.config.log.event("glass_presented", "vm_id", vm.ID, "width", width, "height", height)
 			vm.Glass.Width = width
 			vm.Glass.Height = height
 			if op.State == "running" {
@@ -730,7 +757,12 @@ func (s *headlessServer) spawnGlass(w http.ResponseWriter, vm *headlessVM, req h
 		}
 	}()
 }
-func (s *headlessServer) shutdown(ctx context.Context) error {
+func (s *headlessServer) shutdown(ctx context.Context) (retErr error) {
+	start := time.Now()
+	s.config.log.event("shutdown_start")
+	defer func() {
+		s.config.log.event("shutdown_finished", "duration_ms", time.Since(start).Milliseconds(), "cause", logCause(retErr))
+	}()
 	select {
 	case s.shutdownGate <- struct{}{}:
 		defer func() { <-s.shutdownGate }()

@@ -12,6 +12,10 @@ func ProbeHostRenderer() error {
 	return errors.New("VirGL host rendering is available on Darwin, Linux/amd64 and Windows/amd64")
 }
 
+func ProbeHostRendererInfo() (HostRendererInfo, error) {
+	return HostRendererInfo{}, ProbeHostRenderer()
+}
+
 func NewHostRenderer() (virtio.GPURenderer, error) {
 	return nil, ProbeHostRenderer()
 }

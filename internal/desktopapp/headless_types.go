@@ -3,8 +3,6 @@ package desktopapp
 import (
 	"context"
 	"errors"
-	"fmt"
-	"github.com/tinyrange/crumblecracker/internal/core/virtio"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -12,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/tinyrange/crumblecracker/internal/core/virtio"
 )
 
 // These DTOs are the public v1 contract, independent of the embedded runtime.
@@ -327,5 +327,5 @@ func asHeadlessError(err error, code string) *headlessError {
 		return headlessFailure("insufficient_disk", "Insufficient disk space")
 	}
 	// Backend errors can contain registry URLs or guest environment values.
-	return headlessFailure(code, fmt.Sprintf("%s", strings.ReplaceAll(code, "_", " ")))
+	return headlessFailure(code, strings.ReplaceAll(code, "_", " "))
 }

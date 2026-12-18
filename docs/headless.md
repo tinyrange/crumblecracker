@@ -35,6 +35,38 @@ its request returns 409. A disconnected client does not cancel accepted work.
 Retain the key until the caller has reconciled the result. Failed shutdown retries
 use a new key. IDs and replay/operation records are scoped to the child lifetime.
 
+## Session logs
+
+NeurodeskAppX creates a separate `ndappx-*.log` file for each headless or
+desktop launch. The backend prints the path to stderr. The location is
+independent of the VM cache and the guest's shared folders.
+
+| Host | Default log directory |
+| --- | --- |
+| Linux | `$XDG_STATE_HOME/NeurodeskAppX/logs` or `~/.local/state/NeurodeskAppX/logs` |
+| macOS | `~/Library/Logs/NeurodeskAppX` |
+| Windows | `%LocalAppData%\NeurodeskAppX\logs` |
+
+Set `NEURODESK_CC_LOG_DIR` in the launcher's environment to choose another
+directory. On Linux, follow the newest session after starting the app with
+
+```sh
+dir="${NEURODESK_CC_LOG_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/NeurodeskAppX/logs}"
+tail -n +1 -f "$(ls -t "$dir"/ndappx-*.log | head -n 1)"
+```
+
+Each line is a JSON record with a timestamp and elapsed time. For a GPU issue,
+look for `gpu_probe_ready` or `gpu_probe_failed`, then follow the VM ID through
+`boot_attempt`, `boot_failed`, cleanup and any `retry_without_gpu` event.
+The first failure remains in the log even if the retry succeeds. The file
+includes build, hardware and driver details. It omits API and Jupyter tokens,
+request bodies, guest environment values, raw guest output and shared paths.
+Review the file before sharing it.
+
+Logs are limited to 8 MiB per launch. At startup the app removes its own
+logs older than 14 days from the default directory. Custom directories are
+excluded from cleanup. If logging fails, the app warns on stderr and continues.
+
 ## Session sequence
 
 1. `GET /v1/info` and `GET /v1/virtualization`. A negative virtualization check is
@@ -124,9 +156,18 @@ both the image and kernel are ready. Polling recomputes rates even during stalls
 The initial implementation uses full layer preparation for new downloads and
 reuses cached indexed/enhanced layers. It does not claim that future CVMFS content
 has already been downloaded. Windowless desktop GPU acceleration is available
-on Apple Silicon, Linux/amd64, and Windows/amd64. It defaults to enabled when
-the backend can initialize the hardware renderer. Set
-`display.gpu_acceleration` to `false` to opt out, as in the request above.
+on Apple Silicon, Linux/amd64, and Windows/amd64. For **Auto**, omit
+`display.gpu_acceleration`. The backend tries acceleration if the host probe
+succeeds. If renderer initialization fails or the guest graphics setup script
+exits unsuccessfully, the backend releases the first VM and retries once with
+software rendering within the original boot deadline. The VM ID stays the same.
+Read `config.display.gpu_acceleration` from `GET /v1/vms/{vm_id}` for the
+effective setting.
+
+Set `display.gpu_acceleration` to `false` for software rendering, as in the
+request above. Set it to `true` to require acceleration and surface any GPU
+failure directly.
+
 The renderer owns its offscreen
 hardware OpenGL context, and Glass presents pixels via framebuffer readback.
 Linux requires EGL, GBM, and an accessible DRM render node with a supported
@@ -138,6 +179,20 @@ output. For hardware acceptance, also verify the host OpenGL renderer identity.
 Glass has presented a frame. It is not a capture of unrelated host windows.
 
 ## Shutdown and failures
+
+For a failed start, display the operation's `error.message` and `error.code`.
+The VM's `last_error` carries the same diagnostic. Read `error.details.phase`
+for the failed step even after the operation has completed. A guest graphics
+script failure also includes `exit_code`. For example, `gpu_virgl_server_missing`
+means the image lacks `virgl_test_server`, while `gpu_host_render_node_denied`
+means the host process could not access a DRM render node.
+
+If Auto uses software because the GPU probe or accelerated start failed,
+`result.gpu_fallback` contains the original diagnostic. If software startup
+also fails, look in `error.details.gpu_fallback`. A failure to release the
+first VM prevents a retry and appears in `error.details.cleanup_error`.
+Only forward these diagnostic fields. The full result can contain Jupyter
+credentials, and raw guest logs can include private environment values.
 
 VM stop closes/detaches Glass before asking systemd to power off the guest. It
 waits for guest exit before releasing runtime/storage resources. Failure leaves

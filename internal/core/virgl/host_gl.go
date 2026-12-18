@@ -345,11 +345,18 @@ func newHostRenderer(host *openGLHost) (virtio.GPURenderer, error) {
 
 // ProbeHostRenderer checks the same hardware context and limits as a VM boot.
 func ProbeHostRenderer() error {
+	_, err := ProbeHostRendererInfo()
+	return err
+}
+
+// ProbeHostRendererInfo also reports the renderer identified by the probe.
+func ProbeHostRendererInfo() (HostRendererInfo, error) {
 	host, err := newDefaultHost()
 	if err != nil {
-		return err
+		return HostRendererInfo{}, err
 	}
-	return host.close()
+	info := HostRendererInfo{Vendor: host.gl.vendor, Renderer: host.gl.renderer, Version: host.gl.version}
+	return info, host.close()
 }
 
 type openGLContextFactory func() (*hostGL, func(), error)
@@ -369,7 +376,7 @@ func newOpenGLHost(openContext openGLContextFactory, sharedPresentation bool) (*
 	go host.contextLoop(openContext, ready)
 	if err := <-ready; err != nil {
 		<-host.done
-		return nil, err
+		return nil, &ContextError{cause: err}
 	}
 	return host, nil
 }

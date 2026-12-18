@@ -1,11 +1,33 @@
 package virgl
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"sync"
 
 	"github.com/tinyrange/crumblecracker/internal/core/virtio"
+)
+
+// HostRendererInfo describes the hardware context on drivers that report it.
+type HostRendererInfo struct {
+	Vendor, Renderer, Version string
+}
+
+// ContextError isolates driver initialization errors from any enclosing VM
+// error, which can also contain private guest output.
+type ContextError struct{ cause error }
+
+func (e *ContextError) Error() string { return e.cause.Error() }
+func (e *ContextError) Unwrap() error { return e.cause }
+
+// ErrRendererInit identifies a failure before the guest can use the host GPU.
+var ErrRendererInit = errors.New("create experimental VirGL renderer")
+
+// These errors distinguish host prerequisites without exposing paths or driver strings.
+var (
+	ErrRenderNode    = errors.New("VirGL requires an accessible DRM render node")
+	ErrOpenGLProfile = errors.New("incompatible VirGL OpenGL profile")
 )
 
 const (
